@@ -1,0 +1,1775 @@
+openapi: 3.1.0
+info:
+  title: 하루곰 MVP API
+  version: 0.4.0-draft
+  description: |-
+    프론트엔드와 백엔드가 검토할 목표 계약입니다. 현재 서버에서 모든 작업을 호출할 수 있는 단계는 아닙니다.
+    각 작업의 `x-implementation`은 `implemented`(기존 동작 유지), `changed`(기존 경로 변경 필요), `planned`(신규 구현 필요) 중 하나입니다.
+    `[변경]` 표시가 있는 요청과 응답은 목표 형태만 기술합니다. `[예정]` 작업의 경로와 DTO는 연동 제안입니다.
+
+    - 자체 회원가입 후 별도로 로그인합니다. 소셜 로그인과 소셜 계정 연결은 별개입니다. 이메일 일치만으로 계정을 합치지 않습니다.
+    - 보호된 작업은 Authorization 헤더에 Bearer 접근 토큰을 보냅니다. security가 빈 배열인 작업은 접근 토큰을 요구하지 않습니다.
+    - 날짜 기준은 Asia/Seoul입니다. 소유자와 일기 작성 시점의 곰을 서버가 정합니다. 타인의 리소스는 404, 잘못된 커서는 400입니다.
+    - 일기 저장과 먹이 사용에는 각각 선택적으로 Idempotency-Key를 보냅니다. 갱신 토큰은 한 번만 전송하세요.
+    - 본문은 JSON입니다. 중복 필드명, 추가 JSON 문서, 숫자형 enum, 문자열 필드의 숫자·불리언 입력은 거절합니다.
+    - 오류는 application/problem+json입니다. 오류 문구는 표시용입니다. 예시 자격 증명·토큰·UUID는 설명용입니다.
+    - 공급자별 인증 결과 전달 방식, 연결 전 본인 확인 수단, 미연결 소셜 계정의 첫 로그인, 이메일 인증 전 접근 범위,
+      일회용 증명 만료·재발급, 비밀번호 재설정 시 세션 처리와 탈퇴 정책은 팀 결정이 필요합니다.
+servers:
+  - url: http://127.0.0.1:8080
+    description: 로컬 프로필. 변경·예정 작업은 구현 후 호출할 수 있습니다.
+security:
+  - bearerAuth: []
+tags:
+  - name: 인증
+    description: 회원가입, 자체·소셜 로그인, 명시적 연결, 이메일 인증, 비밀번호 재설정, 세션과 탈퇴
+  - name: 일기
+    description: 일기 작성·조회·삭제와 하루 첫 보상
+  - name: 먹이와 성장
+    description: 보관한 먹이 사용과 21회 도달 시 자동 세대 전환
+  - name: 추천·달력·회상
+    description: 선택적 AI 추천, 월별 기록과 인간 캐릭터의 일기 발췌
+  - name: 운영 상태
+    description: 인증 없이 조회하는 Actuator 상태 정보
+
+paths:
+
+  /api/v1/auth/signup:
+    post:
+      tags: [인증]
+      operationId: signup
+      x-implementation: implemented
+      summary: 회원가입
+      description: 회원, 이메일·비밀번호 계정과 첫 아기곰 한 마리를 한 트랜잭션에 생성합니다. 비밀번호는 솔트를 적용한 해시로만 저장합니다. 가입 응답에 토큰은 없으며 별도로 로그인합니다.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+            example:
+              email: bear@example.org
+              password: One small step for a bear!
+      responses:
+        '201':
+          description: 계정 생성 및 정규화된 이메일 반환
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegisteredProfile'
+              example:
+                userId: 725ed1f8-db9d-4c0f-a4be-1130ee2e7076
+                email: bear@example.org
+        '400':
+          description: 이메일 형식, 비밀번호 길이·공백 또는 이메일과의 동일성 검사 실패.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              example:
+                title: Bad Request
+                status: 400
+                detail: 이메일과 다른 15~128자 비밀번호를 입력해 주세요.
+                instance: /api/v1/auth/signup
+        '409':
+          $ref: '#/components/responses/DuplicateAccount'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+
+  /api/v1/auth/login:
+    post:
+      tags: [인증]
+      operationId: login
+      x-implementation: implemented
+      summary: 로그인 및 토큰 발급
+      description: 로그인마다 독립적인 세션을 생성합니다. 비밀번호 검증에 5회 연속 실패하면 5분간 로그인이 잠깁니다. 잠금 중에는 올바른 비밀번호도 거절합니다. 성공하거나 잠금이 끝나면 실패 횟수를
+        초기화합니다. 이메일 인증 전 로그인 허용 범위는 아직 결정되지 않았습니다.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            example:
+              email: bear@example.org
+              password: One small step for a bear!
+      responses:
+        '200':
+          description: Access Token과 일회용 Refresh Token 발급
+          headers:
+            Cache-Control:
+              description: 토큰 응답 저장 금지
+              schema: {type: string, const: no-store}
+              example: no-store
+            Pragma:
+              description: 캐시 사용 금지
+              schema: {type: string, const: no-cache}
+              example: no-cache
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tokens'
+              example:
+                accessToken: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+                tokenType: Bearer
+                expiresIn: 1800
+                refreshToken: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBQ
+                refreshExpiresIn: 2592000
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: 미등록 이메일, 잘못된 비밀번호, 잠금 상태를 구분하지 않습니다.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              example:
+                title: Unauthorized
+                status: 401
+                detail: 이메일 또는 비밀번호를 확인해 주세요.
+                instance: /api/v1/auth/login
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+
+  /api/v1/auth/social/login:
+    post:
+      tags: [인증]
+      operationId: socialLogin
+      x-implementation: planned
+      summary: '[예정] 구글·카카오 로그인'
+      description: |-
+        공급자 인증 결과를 서버에서 검증하고 연결된 회원의 세션을 엽니다. 이메일이 같다는 이유로 기존 회원에 연결하지 않습니다.
+        명세 예시는 이미 연결된 사용자의 로그인입니다. 미연결 계정의 최초 가입 절차와 공급자별 증명 형식은 미정입니다.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SocialLoginRequest'
+            example:
+              provider: google
+              providerCredential: example-google-proof
+      responses:
+        '200':
+          description: 연결된 동일 회원으로 로그인합니다. 자체 로그인과 동일한 토큰 쌍을 발급합니다.
+          headers:
+            Cache-Control:
+              description: 토큰 응답 저장 금지
+              schema: {type: string, const: no-store}
+              example: no-store
+            Pragma:
+              description: 캐시 사용 금지
+              schema: {type: string, const: no-cache}
+              example: no-cache
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tokens'
+              example:
+                accessToken: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+                tokenType: Bearer
+                expiresIn: 1800
+                refreshToken: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBQ
+                refreshExpiresIn: 2592000
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: 공급자 인증 실패 또는 유효하지 않은 증명.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              example:
+                title: Unauthorized
+                status: 401
+                detail: 소셜 인증을 확인해 주세요.
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '503':
+          $ref: '#/components/responses/ProviderUnavailable'
+
+  /api/v1/auth/social/link:
+    post:
+      tags: [인증]
+      operationId: linkSocialAccount
+      x-implementation: planned
+      summary: '[예정] 자체 계정에 소셜 계정 연결'
+      description: |-
+        자체 회원이 연결을 명시적으로 선택한 경우에만 요청합니다. 현재 세션에 더해 본인 재확인과 연결하려는 공급자의 인증에 모두 성공해야 합니다.
+        연동 예시는 현재 비밀번호를 재확인하는 안입니다. 접근 토큰만으로는 연결할 수 없습니다. 다른 회원의 연결을 이전하거나 새 회원·곰을 생성하지 않습니다.
+        완료 후 GET /api/v1/auth/me의 linkedProviders에서 결과를 조회합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SocialLinkRequest'
+            example:
+              provider: kakao
+              providerCredential: example-kakao-proof
+              currentPassword: One small step for a bear!
+      responses:
+        '204':
+          description: 공급자 연결 완료. 응답 본문 없음.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 자체 계정의 본인 재확인 또는 공급자 인증 실패.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              example:
+                title: Forbidden
+                status: 403
+                detail: 본인 또는 공급자 인증을 확인해 주세요.
+        '409':
+          description: 해당 소셜 계정이 이미 연결됐거나 같은 공급자의 기존 연결과 충돌합니다.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              example:
+                title: Conflict
+                status: 409
+                detail: 이미 연결된 계정입니다.
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '503':
+          $ref: '#/components/responses/ProviderUnavailable'
+
+  /api/v1/auth/email-verifications:
+    post:
+      tags: [인증]
+      operationId: requestEmailVerification
+      x-implementation: planned
+      summary: '[예정] 이메일 인증 요청'
+      description: 입력 주소에 해당하는 자체 계정이 있으면 이메일로 해당 목적의 일회용 증명을 전달합니다. 가입 여부를 응답으로 알려 주지 않습니다. 증명의 형식과 만료·재발급 제한은 미정입니다.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmailRequest'
+            example:
+              email: bear@example.org
+      responses:
+        '202':
+          description: 요청 접수. 계정 유무와 관계없이 본문과 토큰을 반환하지 않습니다.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+
+  /api/v1/auth/email-verifications/confirm:
+    post:
+      tags: [인증]
+      operationId: confirmEmailVerification
+      x-implementation: planned
+      summary: '[예정] 이메일 인증 완료'
+      description: 인증 전용 증명을 한 번만 소비하고 해당 자체 계정의 이메일 확인 시각을 기록합니다. 비밀번호 재설정용 증명은 사용할 수 없습니다.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyEmailRequest'
+            example:
+              token: example-verify-email-proof
+      responses:
+        '204':
+          description: 인증 완료. 응답 본문 없음.
+        '400':
+          $ref: '#/components/responses/ActionTokenInvalid'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+
+  /api/v1/auth/password-resets:
+    post:
+      tags: [인증]
+      operationId: requestPasswordReset
+      x-implementation: planned
+      summary: '[예정] 비밀번호 재설정 요청'
+      description: 입력 주소에 해당하는 자체 계정이 있으면 이메일로 해당 목적의 일회용 증명을 전달합니다. 가입 여부를 응답으로 알려 주지 않습니다. 증명의 형식과 만료·재발급 제한은 미정입니다.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmailRequest'
+            example:
+              email: bear@example.org
+      responses:
+        '202':
+          description: 요청 접수. 계정 유무와 관계없이 본문과 토큰을 반환하지 않습니다.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+
+  /api/v1/auth/password-resets/confirm:
+    post:
+      tags: [인증]
+      operationId: confirmPasswordReset
+      x-implementation: planned
+      summary: '[예정] 비밀번호 재설정 완료'
+      description: 재설정 전용 증명을 한 번만 소비합니다. 가입과 동일한 비밀번호 규칙으로 검사하고 새 비밀번호 해시를 저장합니다. 기존 로그인 세션 처리 방침은 미정입니다.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResetPasswordRequest'
+            example:
+              token: example-reset-password-proof
+              newPassword: Another step for a bear!
+      responses:
+        '204':
+          description: 재설정 완료. 응답 본문 없음.
+        '400':
+          $ref: '#/components/responses/ActionTokenInvalid'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+
+  /api/v1/auth/refresh:
+    post:
+      tags: [인증]
+      operationId: refreshTokens
+      x-implementation: implemented
+      summary: 토큰 쌍 갱신
+      description: |-
+        가장 최근 발급받은 Refresh Token을 본문에 보냅니다. 응답의 두 토큰을 함께 교체하세요.
+        같은 토큰으로 동시에 갱신하거나 사용한 토큰을 다시 보내면 해당 세션 전체가 폐기되어 재로그인이 필요합니다.
+        정상 갱신 시 이전 Access Token은 자체 만료 또는 세션 폐기까지 유효합니다. 세션의 만료 시각은 연장되지 않습니다.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+            example:
+              refreshToken: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBQ
+      responses:
+        '200':
+          description: 새 토큰 쌍과 잔여 시간. 예시는 로그인 30분 후 갱신한 경우입니다.
+          headers:
+            Cache-Control:
+              description: 토큰 응답 저장 금지
+              schema: {type: string, const: no-store}
+              example: no-store
+            Pragma:
+              description: 캐시 사용 금지
+              schema: {type: string, const: no-cache}
+              example: no-cache
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tokens'
+              example:
+                accessToken: CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCg
+                tokenType: Bearer
+                expiresIn: 1800
+                refreshToken: DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDw
+                refreshExpiresIn: 2590200
+        '400':
+          description: 형식 오류, 미등록, 만료, 폐기 또는 이미 사용된 Refresh Token.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              example:
+                title: Bad Request
+                status: 400
+                detail: 갱신 토큰이 유효하지 않습니다.
+                instance: /api/v1/auth/refresh
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+
+  /api/v1/auth/me:
+    get:
+      tags: [인증]
+      operationId: getCurrentUser
+      x-implementation: changed
+      summary: '[변경] 내 계정 조회'
+      description: 내 계정의 이메일 인증 여부와 연결된 공급자를 함께 조회합니다. 현재 서버는 userId와 email만 반환합니다.
+      responses:
+        '200':
+          description: 현재 사용자
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Profile'
+              examples:
+                registered:
+                  summary: 자체 가입 직후, 이메일 인증 전
+                  value:
+                    userId: 725ed1f8-db9d-4c0f-a4be-1130ee2e7076
+                    email: bear@example.org
+                    emailVerified: false
+                    linkedProviders: []
+                linked:
+                  summary: 이메일 인증과 두 공급자 연결 완료
+                  value:
+                    userId: 725ed1f8-db9d-4c0f-a4be-1130ee2e7076
+                    email: bear@example.org
+                    emailVerified: true
+                    linkedProviders: [google, kakao]
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+    delete:
+      tags: [인증]
+      operationId: withdrawAccount
+      x-implementation: planned
+      summary: '[예정] 회원 탈퇴'
+      description: 인증된 현재 회원의 탈퇴를 처리합니다. 완료 시 모든 세션과 로그인 수단으로 해당 계정에 접근할 수 없습니다. 추가 본인 확인 여부와 데이터 보존·파기 기준은 미정입니다.
+      responses:
+        '204':
+          description: 탈퇴 완료. 앱에서 저장된 토큰을 지웁니다. 응답 본문은 없습니다.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+
+  /api/v1/auth/logout:
+    post:
+      tags: [인증]
+      operationId: revokeCurrentToken
+      x-implementation: implemented
+      summary: 현재 세션 로그아웃
+      description: 현재 로그인 세션의 Access Token과 Refresh Token을 모두 폐기합니다. 다른 로그인 세션은 유지합니다. 세션 ID가 없는 구형 토큰은 해당 토큰만 삭제합니다.
+      responses:
+        '204':
+          description: 로그아웃 완료. 응답 본문 없음.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+
+  /api/v1/diaries:
+    post:
+      tags: [일기]
+      operationId: createDiary
+      x-implementation: changed
+      summary: '[변경] 일기 작성 및 첫 보상 지급'
+      description: |-
+        횟수 제한 없이 작성합니다. 서버가 사용자 행을 잠근 뒤 서울 날짜와 현재 육성 중인 본인 곰을 결정합니다.
+        모든 신규 일기는 그 곰에 연결합니다. 육성 곰이 없으면 일기와 보상 모두 저장하지 않습니다.
+        하루 첫 성공에만 마늘 또는 쑥 중 하나를 각각 50% 확률로 지급합니다. 지급한 먹이의 경험 카테고리는 일기 수정·삭제 후에도 유지합니다.
+        기존 키로 현재 저장된 본문·분류와 같은 요청을 다시 보내면 같은 일기와 지급 결과를 201로 반환합니다. 원본을 지웠거나 편집 등으로 입력이 달라졌으면 409입니다.
+        키를 생략하면 매 요청이 새 일기가 됩니다. 일기 삭제나 먹이 사용으로 그날의 보상이 다시 지급되지는 않습니다.
+      parameters:
+        - $ref: '#/components/parameters/DiaryKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateDiaryRequest'
+            example:
+              content: 발표를 끝냈다.
+              category: COURAGE
+      responses:
+        '201':
+          description: 생성된 일기와 해당 일기의 보상
+          headers:
+            Location:
+              description: 일기 상세 조회의 상대 경로
+              schema: {type: string, format: uri-reference}
+              example: /api/v1/diaries/75596c9a-fbab-41f8-86f8-696d79899d4f
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedDiary'
+              examples:
+                first:
+                  summary: 하루 첫 저장
+                  value:
+                    id: 75596c9a-fbab-41f8-86f8-696d79899d4f
+                    diaryDate: '2026-12-17'
+                    content: 발표를 끝냈다.
+                    category: COURAGE
+                    reward:
+                      id: e0a35fcc-d4a8-4dea-b114-d16439a71baa
+                      foodType: GARLIC
+                      category: COURAGE
+                    characterId: bd19634a-1b51-493a-aa83-674efe3de62b
+                later:
+                  summary: 같은 날 추가 저장
+                  value:
+                    id: b27c9d74-e33c-49c4-b86e-bddff9e7afa7
+                    diaryDate: '2026-12-17'
+                    content: 팀원들과 축하했다.
+                    category: LOVE
+                    reward: null
+                    characterId: bd19634a-1b51-493a-aa83-674efe3de62b
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: 저장 키 충돌, 삭제된 원본 또는 육성 중인 캐릭터가 없는 상태.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              examples:
+                keyConflict:
+                  summary: 저장 키 충돌
+                  value:
+                    title: Conflict
+                    status: 409
+                    detail: 이미 사용된 일기 저장 키입니다.
+                    instance: /api/v1/diaries
+                noActiveBear:
+                  summary: 현재 육성 곰을 찾지 못함
+                  value:
+                    title: Conflict
+                    status: 409
+                    detail: 육성 중인 곰이 없습니다.
+                    instance: /api/v1/diaries
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+    get:
+      tags: [일기]
+      operationId: listDiariesByDate
+      x-implementation: changed
+      summary: '[변경] 날짜별 일기 목록'
+      description: 삭제되지 않은 일기를 작성 시각, ID 오름차순으로 조회합니다. 첫 요청에는 cursor를 생략합니다. 다음 요청은 date를 유지하고 nextCursor를 cursor에 넣습니다.
+        삭제된 일기도 기준점으로 쓸 수 있습니다.
+      parameters:
+        - name: date
+          in: query
+          required: true
+          description: 조회 날짜
+          schema:
+            $ref: '#/components/schemas/ServiceDate'
+          example: '2026-12-17'
+        - name: limit
+          in: query
+          required: false
+          description: 한 번에 가져올 최대 개수
+          schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+          example: 1
+        - name: cursor
+          in: query
+          required: false
+          description: 본인의 같은 날짜 일기 ID. 해당 일기 다음부터 조회합니다.
+          schema:
+            $ref: '#/components/schemas/Uuid'
+          example: 75596c9a-fbab-41f8-86f8-696d79899d4f
+      responses:
+        '200':
+          description: 작성순 일기 목록
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiaryList'
+              examples:
+                first:
+                  summary: limit=1, 다음 페이지 있음
+                  value:
+                    items:
+                      - id: 75596c9a-fbab-41f8-86f8-696d79899d4f
+                        diaryDate: '2026-12-17'
+                        content: 발표를 끝냈다.
+                        category: COURAGE
+                        characterId: bd19634a-1b51-493a-aa83-674efe3de62b
+                    nextCursor: 75596c9a-fbab-41f8-86f8-696d79899d4f
+                last:
+                  summary: 다음 페이지 없음
+                  value:
+                    items:
+                      - id: b27c9d74-e33c-49c4-b86e-bddff9e7afa7
+                        diaryDate: '2026-12-17'
+                        content: 팀원들과 축하했다.
+                        category: LOVE
+                        characterId: bd19634a-1b51-493a-aa83-674efe3de62b
+                    nextCursor: null
+        '400':
+          description: 날짜·limit·커서 형식 오류 또는 다른 날짜·사용자의 커서.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              example:
+                title: Bad Request
+                status: 400
+                detail: 이 날짜의 일기 커서가 유효하지 않습니다.
+                instance: /api/v1/diaries
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+
+  /api/v1/diaries/{diaryId}:
+    get:
+      tags: [일기]
+      operationId: getDiary
+      x-implementation: changed
+      summary: '[변경] 일기 상세 조회'
+      description: 작성 당시 캐릭터 ID와 현재 본문·카테고리를 반환합니다. 작성 응답의 reward 필드는 상세·목록 조회에서 제외합니다.
+      parameters:
+        - $ref: '#/components/parameters/DiaryId'
+      responses:
+        '200':
+          description: 일기 한 건
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Diary'
+              example:
+                id: 75596c9a-fbab-41f8-86f8-696d79899d4f
+                diaryDate: '2026-12-17'
+                content: 발표를 끝냈다.
+                category: COURAGE
+                characterId: bd19634a-1b51-493a-aa83-674efe3de62b
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/DiaryNotFound'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+    patch:
+      tags: [일기]
+      operationId: updateDiary
+      x-implementation: planned
+      summary: '[예정] 일기 본문·카테고리 수정'
+      description: 본인의 미삭제 일기에서 전달한 필드만 바꿉니다. 날짜와 작성 시점의 곰은 유지합니다. 다음 조회부터 달력은 바뀐 분류를, 회상은 수정한 원문을 사용합니다. 먹이 지급·회수·재분류와
+        성향 재계산은 없습니다. 예시에서 기존 COURAGE 먹이는 그대로 유지됩니다.
+      parameters:
+        - $ref: '#/components/parameters/DiaryId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateDiaryRequest'
+            example:
+              content: 팀원들과 발표를 끝냈다.
+              category: LOVE
+      responses:
+        '200':
+          description: 수정된 일기. 지급 이력은 바뀌지 않습니다.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Diary'
+              example:
+                id: 75596c9a-fbab-41f8-86f8-696d79899d4f
+                diaryDate: '2026-12-17'
+                content: 팀원들과 발표를 끝냈다.
+                category: LOVE
+                characterId: bd19634a-1b51-493a-aa83-674efe3de62b
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/DiaryNotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+    delete:
+      tags: [일기]
+      operationId: deleteDiary
+      x-implementation: implemented
+      summary: 일기 삭제
+      description: 본문을 비우고 삭제 시각을 저장합니다. 목록·달력·회상에서 제외합니다. 미사용 먹이를 회수하지 않고 이미 반영한 성장과 저장 키도 유지합니다. 반복 삭제는 404입니다.
+      parameters:
+        - $ref: '#/components/parameters/DiaryId'
+      responses:
+        '204':
+          description: 삭제 완료. 응답 본문 없음.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/DiaryNotFound'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+
+  /api/v1/food-rewards:
+    get:
+      tags: [먹이와 성장]
+      operationId: listAvailableFoodRewards
+      x-implementation: implemented
+      summary: 사용 가능한 먹이 조회
+      description: 본인의 미사용 보상을 지급일, ID 오름차순으로 반환합니다. 보관한 먹이는 다음 곰에게도 사용할 수 있습니다. 원본 일기가 수정되거나 삭제돼도 남습니다.
+      parameters:
+        - name: state
+          in: query
+          required: true
+          description: 대문자 AVAILABLE만 지원합니다.
+          schema:
+            type: string
+            enum: [AVAILABLE]
+          example: AVAILABLE
+      responses:
+        '200':
+          description: 미사용 보상 목록
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FoodRewardList'
+              example:
+                items:
+                  - id: e0a35fcc-d4a8-4dea-b114-d16439a71baa
+                    foodType: GARLIC
+                    category: COURAGE
+        '400':
+          description: state 누락 또는 지원하지 않는 상태.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              example:
+                title: Bad Request
+                status: 400
+                detail: 먹이 조회는 AVAILABLE 상태만 지원합니다.
+                instance: /api/v1/food-rewards
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+
+  /api/v1/characters:
+    get:
+      tags: [먹이와 성장]
+      operationId: listCharacters
+      x-implementation: changed
+      summary: '[변경] 내 캐릭터와 성장 상태 조회'
+      description: 육성 중인 곰 한 마리와 인간이 된 캐릭터를 ID 오름차순으로 조회합니다. HUMAN이 아닌 유일한 캐릭터가 현재 곰입니다. 가입 시 아기곰이 생성됩니다. 먹이 0·4·9·15·21회가
+        성장 기준이며 미접속 패널티나 퇴화는 없습니다.
+      responses:
+        '200':
+          description: 캐릭터 목록
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CharacterList'
+              examples:
+                signup:
+                  summary: 가입 직후
+                  value:
+                    items:
+                      - id: bd19634a-1b51-493a-aa83-674efe3de62b
+                        stage: BABY_BEAR
+                        feedingCount: 0
+                        personalityCounts:
+                          SUNLIGHT: 0
+                          MOONLIGHT: 0
+                          WISDOM: 0
+                          COURAGE: 0
+                          LOVE: 0
+                evolution:
+                  summary: 인간 진화 직후
+                  value:
+                    items:
+                      - id: bd19634a-1b51-493a-aa83-674efe3de62b
+                        stage: HUMAN
+                        feedingCount: 21
+                        personalityCounts:
+                          SUNLIGHT: 5
+                          MOONLIGHT: 3
+                          WISDOM: 4
+                          COURAGE: 6
+                          LOVE: 3
+                      - id: ecfdd757-4acd-4461-9506-2a9984c9da4a
+                        stage: BABY_BEAR
+                        feedingCount: 0
+                        personalityCounts:
+                          SUNLIGHT: 0
+                          MOONLIGHT: 0
+                          WISDOM: 0
+                          COURAGE: 0
+                          LOVE: 0
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+
+  /api/v1/characters/{characterId}/feedings:
+    post:
+      tags: [먹이와 성장]
+      operationId: feedCharacter
+      x-implementation: changed
+      summary: '[변경] 먹이 한 개 사용 및 성장'
+      description: |-
+        본인의 현재 육성 곰에게 미사용 먹이를 하나 줍니다. 다른 곰을 키우던 시기에 받은 먹이도 사용할 수 있습니다.
+        21번째 사용과 인간 진화, 다음 아기곰 생성, 키가 있는 경우 응답 저장을 한 트랜잭션으로 처리합니다. 실패 시 먹이 사용도 롤백합니다.
+        동일한 키·캐릭터·먹이로 재시도하면 진화 후에도 최초 200 응답을 반환합니다. 이후 최신 상태는 캐릭터 목록에서 확인합니다.
+        새 키나 키 없이 이미 사용한 먹이를 다시 주면 409입니다.
+      parameters:
+        - $ref: '#/components/parameters/CharacterId'
+        - $ref: '#/components/parameters/GrowthKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FeedingRequest'
+            example:
+              rewardId: e0a35fcc-d4a8-4dea-b114-d16439a71baa
+      responses:
+        '200':
+          description: character는 먹이를 받은 캐릭터입니다. 21회에는 HUMAN이 되며 앱은 newBear.id를 다음 육성 대상으로 사용합니다.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeedingResult'
+              examples:
+                first:
+                  summary: 첫 번째 먹이
+                  value:
+                    rewardId: e0a35fcc-d4a8-4dea-b114-d16439a71baa
+                    character:
+                      id: bd19634a-1b51-493a-aa83-674efe3de62b
+                      stage: BABY_BEAR
+                      feedingCount: 1
+                      personalityCounts:
+                        SUNLIGHT: 0
+                        MOONLIGHT: 0
+                        WISDOM: 0
+                        COURAGE: 1
+                        LOVE: 0
+                    newBear: null
+                evolution:
+                  summary: 21번째 섭취와 다음 아기곰 자동 생성
+                  value:
+                    rewardId: e0a35fcc-d4a8-4dea-b114-d16439a71baa
+                    character:
+                      id: bd19634a-1b51-493a-aa83-674efe3de62b
+                      stage: HUMAN
+                      feedingCount: 21
+                      personalityCounts:
+                        SUNLIGHT: 5
+                        MOONLIGHT: 3
+                        WISDOM: 4
+                        COURAGE: 6
+                        LOVE: 3
+                    newBear:
+                      id: ecfdd757-4acd-4461-9506-2a9984c9da4a
+                      stage: BABY_BEAR
+                      feedingCount: 0
+                      personalityCounts:
+                        SUNLIGHT: 0
+                        MOONLIGHT: 0
+                        WISDOM: 0
+                        COURAGE: 0
+                        LOVE: 0
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: 캐릭터 또는 먹이가 없거나 다른 사용자의 소유입니다.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              example:
+                title: Not Found
+                status: 404
+                detail: 먹이를 찾을 수 없습니다.
+                instance: /api/v1/characters/bd19634a-1b51-493a-aa83-674efe3de62b/feedings
+        '409':
+          description: 육성 대상이 아닌 캐릭터, 이미 사용한 먹이, 진화 충돌 또는 다른 먹이 사용 요청에 재사용한 키.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              example:
+                title: Conflict
+                status: 409
+                detail: 이미 사용한 먹이입니다.
+                instance: /api/v1/characters/bd19634a-1b51-493a-aa83-674efe3de62b/feedings
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+
+  /api/v1/diary-category-recommendations:
+    post:
+      tags: [추천·달력·회상]
+      operationId: recommendDiaryCategory
+      x-implementation: implemented
+      summary: AI로 경험 카테고리 추천
+      description: |-
+        추천을 활성화하고 API 키를 설정한 경우 입력한 본문을 외부 AI에 전송합니다. 사용자별 서울 날짜 기준 하루 20회이며 외부 호출 실패도 횟수에 포함됩니다.
+        추천 결과는 일기에 자동 저장되지 않습니다. 사용자가 선택한 카테고리로 별도 일기 작성 또는 수정 요청을 보냅니다. 추천을 건너뛰고 직접 선택할 수도 있습니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecommendCategory'
+            example:
+              content: 발표를 끝냈다.
+      responses:
+        '200':
+          description: 추천 카테고리 한 개
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CategoryRecommendation'
+              example:
+                category: COURAGE
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '429':
+          description: 사용자별 하루 추천 한도 소진.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              example:
+                title: Too Many Requests
+                status: 429
+                detail: 오늘의 추천 요청 한도를 사용했습니다.
+                instance: /api/v1/diary-category-recommendations
+        '503':
+          description: 추천 비활성화, API 키 미설정, 외부 호출·응답 처리 실패 또는 일시적 DB 장애. Retry-After는 DB 오류 처리 시에만 제공됩니다.
+          headers:
+            Retry-After:
+              description: 일시적인 DB 오류에서 서버가 안내하는 대기 시간(초)
+              schema: {type: string, const: '1'}
+              example: '1'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              example:
+                title: Service Unavailable
+                status: 503
+                detail: 일기 유형 추천을 사용할 수 없습니다. 경험 유형을 직접 선택해 주세요.
+                instance: /api/v1/diary-category-recommendations
+
+  /api/v1/calendar:
+    get:
+      tags: [추천·달력·회상]
+      operationId: getCalendar
+      x-implementation: implemented
+      summary: 월별 달력 조회
+      description: 미삭제 일기의 최신 분류를 날짜별로 조회합니다. 수정한 일기의 카테고리도 갱신됩니다. 같은 날 중복 분류는 한 번만 표시하고 날짜, 카테고리 코드 순으로 정렬합니다.
+      parameters:
+        - name: month
+          in: query
+          required: true
+          description: 조회 월
+          schema:
+            $ref: '#/components/schemas/ServiceMonth'
+          example: 2026-12
+      responses:
+        '200':
+          description: 월과 날짜별 카테고리 배열
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CalendarMonth'
+              example:
+                month: 2026-12
+                days:
+                  - date: '2026-12-17'
+                    categories: [COURAGE, LOVE]
+        '400':
+          description: 월 누락, 형식 또는 범위 오류.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              example:
+                title: Bad Request
+                status: 400
+                detail: 유효한 월을 입력해 주세요.
+                instance: /api/v1/calendar
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+
+  /api/v1/characters/{characterId}/memories:
+    get:
+      tags: [추천·달력·회상]
+      operationId: listCharacterMemories
+      x-implementation: implemented
+      summary: 인간 캐릭터의 기억 조회
+      description: |-
+        해당 인간 캐릭터를 키울 때 연결된 본인의 미삭제 일기를 작성 시각, ID 내림차순으로 조회합니다. 먹이를 지급받지 않은 일기도 포함합니다.
+        실제 일기 본문을 인용합니다. 공백과 제어 문자를 정리하고 160 코드 포인트를 넘으면 문자 묶음 경계에서 잘라 …를 붙입니다.
+        기록에 없는 경험을 생성하지 않습니다. 수정 후에는 최신 본문을 사용하며 삭제된 일기는 제외합니다. diaryId로 원본을 엽니다.
+        첫 요청에는 cursor를 생략합니다. 같은 캐릭터의 nextCursor로 이어서 조회하며 삭제된 일기도 기준점으로 쓸 수 있습니다.
+      parameters:
+        - $ref: '#/components/parameters/CharacterId'
+        - name: limit
+          in: query
+          required: false
+          description: 한 번에 가져올 최대 개수
+          schema: {type: integer, minimum: 1, maximum: 50, default: 20}
+          example: 20
+        - name: cursor
+          in: query
+          required: false
+          description: 직전 페이지 마지막 일기의 ID. 이 항목은 제외합니다.
+          schema:
+            $ref: '#/components/schemas/Uuid'
+          example: b27c9d74-e33c-49c4-b86e-bddff9e7afa7
+      responses:
+        '200':
+          description: 최근 일기부터 정렬한 회상 목록
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryList'
+              example:
+                items:
+                  - diaryId: 75596c9a-fbab-41f8-86f8-696d79899d4f
+                    text: 그날 일기에 이렇게 적었어요. “발표를 끝냈다.”
+                nextCursor: null
+        '400':
+          description: ID·limit·커서 오류 또는 본인의 해당 캐릭터에 연결되지 않은 일기.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              example:
+                title: Bad Request
+                status: 400
+                detail: 이 캐릭터에 적용할 수 있는 회상 커서가 아닙니다.
+                instance: /api/v1/characters/bd19634a-1b51-493a-aa83-674efe3de62b/memories
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/CharacterNotFound'
+        '409':
+          description: 인간이 되기 전에는 회상을 조회할 수 없습니다.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              example:
+                title: Conflict
+                status: 409
+                detail: 인간이 된 캐릭터의 기억을 볼 수 있습니다.
+                instance: /api/v1/characters/bd19634a-1b51-493a-aa83-674efe3de62b/memories
+        '503':
+          $ref: '#/components/responses/DatabaseUnavailable'
+
+  /actuator/health:
+    get:
+      tags: [운영 상태]
+      operationId: getHealth
+      x-implementation: implemented
+      summary: 전체 상태
+      security: []
+      responses:
+        '200':
+          description: 정상 상태
+          content:
+            application/vnd.spring-boot.actuator.v3+json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: UP
+                groups: [liveness, readiness]
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: UP
+                groups: [liveness, readiness]
+        '503':
+          description: DOWN 또는 OUT_OF_SERVICE 상태
+          content:
+            application/vnd.spring-boot.actuator.v3+json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: DOWN
+                groups: [liveness, readiness]
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: DOWN
+                groups: [liveness, readiness]
+
+  /actuator/health/liveness:
+    get:
+      tags: [운영 상태]
+      operationId: getLiveness
+      x-implementation: implemented
+      summary: 애플리케이션 생존 상태
+      security: []
+      responses:
+        '200':
+          description: 정상 상태
+          content:
+            application/vnd.spring-boot.actuator.v3+json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: UP
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: UP
+        '503':
+          description: DOWN 또는 OUT_OF_SERVICE 상태
+          content:
+            application/vnd.spring-boot.actuator.v3+json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: DOWN
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: DOWN
+
+  /actuator/health/readiness:
+    get:
+      tags: [운영 상태]
+      operationId: getReadiness
+      x-implementation: implemented
+      summary: DB를 포함한 요청 처리 준비 상태
+      security: []
+      responses:
+        '200':
+          description: 정상 상태
+          content:
+            application/vnd.spring-boot.actuator.v3+json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: UP
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: UP
+        '503':
+          description: DOWN 또는 OUT_OF_SERVICE 상태
+          content:
+            application/vnd.spring-boot.actuator.v3+json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: DOWN
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: DOWN
+
+components:
+
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: '로그인 또는 갱신에서 받은 accessToken을 Authorization: Bearer <accessToken> 형식으로 보냅니다. Swagger UI의 Authorize에는 토큰
+        값만 입력합니다.'
+
+  parameters:
+    DiaryId:
+      name: diaryId
+      in: path
+      required: true
+      description: 본인 일기의 ID
+      schema:
+        $ref: '#/components/schemas/Uuid'
+      example: 75596c9a-fbab-41f8-86f8-696d79899d4f
+    CharacterId:
+      name: characterId
+      in: path
+      required: true
+      description: 본인 캐릭터의 ID. 먹이 사용은 현재 육성 곰, 회상 조회는 인간이 된 캐릭터입니다.
+      schema:
+        $ref: '#/components/schemas/Uuid'
+      example: bd19634a-1b51-493a-aa83-674efe3de62b
+    DiaryKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: 같은 일기 저장을 재시도할 때만 재사용합니다. 사용자별로 날짜를 넘어 유지되며 육성 키와 독립적입니다.
+      schema:
+        $ref: '#/components/schemas/Uuid'
+      example: 434a40ad-a398-4691-91f9-a30e51a1c12c
+    GrowthKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: 같은 캐릭터와 먹이에 대한 재시도에만 동일한 UUID를 보냅니다. 일기 저장과 독립적인 사용자별 키입니다. 실패한 요청은 저장하지 않습니다.
+      schema:
+        $ref: '#/components/schemas/Uuid'
+      example: 59cccdc3-f07a-463d-b239-d001f848db58
+
+  responses:
+    BadRequest:
+      description: 본문, 필수값, 자료형, 길이 또는 형식 검증 실패. 경로·쿼리·헤더의 형식이 잘못된 경우도 포함합니다.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+          example:
+            title: Bad Request
+            status: 400
+            detail: Invalid request content.
+    Unauthorized:
+      description: Access Token 누락, 형식 오류, 만료 또는 세션 폐기.
+      headers:
+        WWW-Authenticate:
+          description: 필요한 인증 방식
+          schema: {type: string, const: Bearer}
+          example: Bearer
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+          example:
+            title: Unauthorized
+            status: 401
+            detail: 로그인이 필요합니다.
+            type: about:blank
+    DuplicateAccount:
+      description: 이미 등록된 이메일입니다.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+          example:
+            title: Conflict
+            status: 409
+            detail: 이미 등록된 이메일 또는 계정입니다.
+    CharacterNotFound:
+      description: 해당 캐릭터가 없거나 다른 사용자의 소유입니다.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+          example:
+            title: Not Found
+            status: 404
+            detail: 캐릭터를 찾을 수 없습니다.
+    DiaryNotFound:
+      description: 이미 삭제했거나 존재하지 않는 일기 또는 다른 사용자의 일기입니다.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+          example:
+            title: Not Found
+            status: 404
+            detail: 일기를 찾을 수 없습니다.
+    UnsupportedMedia:
+      description: 처리할 수 없는 요청 본문 형식입니다. Content-Type에 application/json을 사용하세요.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    DatabaseUnavailable:
+      description: MVC에서 처리한 일시적 데이터 접근 장애, DB 연결 또는 트랜잭션 시작 실패.
+      headers:
+        Retry-After:
+          description: 일시적인 DB 오류에서 서버가 안내하는 대기 시간(초)
+          schema: {type: string, const: '1'}
+          example: '1'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+          example:
+            title: Service Unavailable
+            status: 503
+            detail: 잠시 후 다시 시도해 주세요.
+    ProviderUnavailable:
+      description: 공급자 확인 불가 또는 일시적인 DB 장애. DB 장애일 때만 Retry-After 헤더가 있을 수 있습니다.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+          example:
+            title: Service Unavailable
+            status: 503
+            detail: 잠시 후 다시 시도해 주세요.
+      headers:
+        Retry-After:
+          description: 일시적인 DB 오류에서 서버가 안내하는 대기 시간(초)
+          schema: {type: string, const: '1'}
+          example: '1'
+    ActionTokenInvalid:
+      description: 올바르지 않은 본문, 목적 불일치, 만료·사용된 증명 또는 새 비밀번호 검증 실패.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+          example:
+            title: Bad Request
+            status: 400
+            detail: 인증 정보가 유효하지 않습니다.
+
+  schemas:
+    Uuid:
+      type: string
+      format: uuid
+      pattern: ^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$
+    Email:
+      type: string
+      format: email
+      minLength: 1
+      maxLength: 254
+      description: 정규화한 이메일 기준입니다. 입력은 앞뒤 공백을 제거하고 전체를 소문자로 바꾼 뒤 공백 여부, 길이, @Email 및 [!-~]+@[a-z0-9.-]+[.][a-z0-9-]+ 패턴을
+        검사합니다.
+    AccountPassword:
+      type: string
+      format: password
+      writeOnly: true
+      minLength: 15
+      maxLength: 128
+      description: NFC 정규화 후 유니코드 코드 포인트 15~128개, UTF-16 기준 최대 256단위입니다. 앞뒤 공백을 유지하며 공백만 입력할 수 없습니다. 대소문자를 무시하고 이메일과 같으면
+        거절합니다.
+    LoginPassword:
+      type: string
+      format: password
+      writeOnly: true
+      minLength: 1
+      maxLength: 256
+      description: NFC 정규화 후 공백만 있는 입력은 거절합니다. UTF-16 기준 최대 256단위이며 가입 시 길이 규칙은 다시 검사하지 않습니다.
+    RegisterRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          $ref: '#/components/schemas/Email'
+        password:
+          $ref: '#/components/schemas/AccountPassword'
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          $ref: '#/components/schemas/Email'
+        password:
+          $ref: '#/components/schemas/LoginPassword'
+    RegisteredProfile:
+      type: object
+      required: [userId, email]
+      properties:
+        userId:
+          $ref: '#/components/schemas/Uuid'
+        email:
+          $ref: '#/components/schemas/Email'
+    Profile:
+      type: object
+      required: [userId, email, emailVerified, linkedProviders]
+      properties:
+        userId:
+          $ref: '#/components/schemas/Uuid'
+        email:
+          oneOf:
+            - $ref: '#/components/schemas/Email'
+            - {type: 'null'}
+          description: 등록한 자체 계정 이메일입니다. 해당 이메일이 없으면 null입니다.
+        emailVerified:
+          type: boolean
+          description: 자체 계정 이메일의 소유 확인 완료 여부입니다. 등록한 이메일이 없으면 false입니다.
+        linkedProviders:
+          type: array
+          uniqueItems: true
+          maxItems: 2
+          items:
+            $ref: '#/components/schemas/Provider'
+          description: 본인 확인을 마쳐 명시적으로 연결된 공급자 목록입니다. 순서에 의미가 없습니다.
+    Provider:
+      type: string
+      enum: [google, kakao]
+      description: 소셜 공급자 코드입니다. 서버가 이 공급자에 대해 인증한 고유 식별자로 회원을 찾습니다.
+    SocialLoginRequest:
+      type: object
+      required: [provider, providerCredential]
+      additionalProperties: false
+      properties:
+        provider:
+          $ref: '#/components/schemas/Provider'
+        providerCredential:
+          type: string
+          minLength: 1
+          writeOnly: true
+          description: 공급자 인증을 마친 후 서버 검증에 사용할 증명입니다. 공급자별 형식과 교환 방식은 미정입니다. 이메일이나 클라이언트가 입력한 회원 ID는 허용하지 않습니다.
+    SocialLinkRequest:
+      type: object
+      required: [provider, providerCredential, currentPassword]
+      additionalProperties: false
+      properties:
+        provider:
+          $ref: '#/components/schemas/Provider'
+        providerCredential:
+          type: string
+          minLength: 1
+          writeOnly: true
+          description: 공급자 인증을 마친 후 서버 검증에 사용할 증명입니다. 공급자별 형식과 교환 방식은 미정입니다. 이메일이나 클라이언트가 입력한 회원 ID는 허용하지 않습니다.
+        currentPassword:
+          $ref: '#/components/schemas/LoginPassword'
+      description: 자체 계정의 본인 재확인을 현재 비밀번호로 수행하는 연동 제안입니다. 본인 확인 수단은 팀에서 확정해야 합니다.
+    EmailRequest:
+      type: object
+      required: [email]
+      additionalProperties: false
+      properties:
+        email:
+          $ref: '#/components/schemas/Email'
+    ActionToken:
+      type: string
+      minLength: 1
+      writeOnly: true
+      description: 해당 이메일로 전달받은 일회용 인증 또는 재설정 증명입니다. 목적에 맞는 확인 요청에만 사용합니다. 로그인 토큰과 교환할 수 없습니다.
+    VerifyEmailRequest:
+      type: object
+      required: [token]
+      additionalProperties: false
+      properties:
+        token:
+          $ref: '#/components/schemas/ActionToken'
+    ResetPasswordRequest:
+      type: object
+      required: [token, newPassword]
+      additionalProperties: false
+      properties:
+        token:
+          $ref: '#/components/schemas/ActionToken'
+        newPassword:
+          $ref: '#/components/schemas/AccountPassword'
+    Token:
+      type: string
+      pattern: ^[A-Za-z0-9_-]{43}$
+      minLength: 43
+      maxLength: 43
+      description: 32바이트 난수를 패딩 없는 Base64URL로 인코딩한 값입니다.
+    RefreshRequest:
+      type: object
+      required: [refreshToken]
+      properties:
+        refreshToken:
+          $ref: '#/components/schemas/Token'
+    Tokens:
+      type: object
+      required: [accessToken, tokenType, expiresIn, refreshToken, refreshExpiresIn]
+      properties:
+        accessToken:
+          $ref: '#/components/schemas/Token'
+        tokenType: {type: string, const: Bearer}
+        expiresIn:
+          type: integer
+          minimum: 1
+          maximum: 1800
+          format: int64
+          description: Access Token의 남은 유효 시간(초). 세션 잔여 시간을 초과하지 않습니다.
+        refreshToken:
+          $ref: '#/components/schemas/Token'
+        refreshExpiresIn:
+          type: integer
+          minimum: 1
+          maximum: 2592000
+          format: int64
+          description: 새 Refresh Token과 세션의 남은 유효 시간(초). 로그인 시점부터 30일로 고정됩니다.
+    ServiceDate:
+      type: string
+      format: date
+      pattern: ^[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}$
+      examples: ['2026-12-17']
+      description: 서울 기준 실제 달력 날짜입니다. 연도는 1000~9999입니다.
+    ServiceMonth:
+      type: string
+      pattern: ^[1-9][0-9]{3}-(0[1-9]|1[0-2])$
+      examples: [2026-12]
+      description: 서울 기준 조회 월입니다. 연도는 1000~9999입니다.
+    DiaryCategory:
+      type: string
+      enum: [SUNLIGHT, MOONLIGHT, WISDOM, COURAGE, LOVE]
+      description: |
+        `SUNLIGHT`(햇살)는 기쁘고 행복한 일, `MOONLIGHT`(달빛)는 속상했던 일, `WISDOM`(지혜)은 새롭게 배운 일,
+        `COURAGE`(용기)는 처음 도전한 일, `LOVE`(사랑)는 누군가와 함께한 일입니다.
+    DiaryContent:
+      type: string
+      minLength: 1
+      maxLength: 5000
+      x-max-utf16-code-units: 5000
+      description: 일기 본문입니다. 공백만으로 구성된 본문은 거절합니다. 서버는 최대 길이를 UTF-16 코드 단위로 계산합니다.
+    CreateDiaryRequest:
+      type: object
+      required: [content, category]
+      additionalProperties: true
+      description: 서버가 작성자, 서울 기준 작성일, 저장 시점에 육성 중인 곰을 정합니다. 클라이언트는 본문과 최종 카테고리만 보냅니다.
+      properties:
+        content:
+          $ref: '#/components/schemas/DiaryContent'
+        category:
+          $ref: '#/components/schemas/DiaryCategory'
+    Diary:
+      type: object
+      required: [id, diaryDate, content, category, characterId]
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        diaryDate:
+          $ref: '#/components/schemas/ServiceDate'
+        content:
+          $ref: '#/components/schemas/DiaryContent'
+        category:
+          $ref: '#/components/schemas/DiaryCategory'
+        characterId:
+          $ref: '#/components/schemas/Uuid'
+          description: 작성 당시 육성하던 곰의 ID입니다. 편집하거나 그 곰이 인간이 돼도 유지됩니다.
+    CreatedDiary:
+      allOf:
+        - $ref: '#/components/schemas/Diary'
+        - type: object
+          required: [reward]
+          properties:
+            reward:
+              oneOf:
+                - $ref: '#/components/schemas/FoodReward'
+                - {type: 'null'}
+              description: 해당 일기에 지급된 보상입니다. 사용 가능 여부는 먹이 목록에서 확인합니다.
+    DiaryList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Diary'
+          maxItems: 100
+        nextCursor:
+          oneOf:
+            - $ref: '#/components/schemas/Uuid'
+            - {type: 'null'}
+          description: 다음 페이지가 있으면 이번 마지막 항목의 일기 ID입니다. 마지막 페이지에는 null을 반환합니다.
+    FoodReward:
+      type: object
+      required: [id, foodType, category]
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        foodType:
+          type: string
+          enum: [GARLIC, MUGWORT]
+          description: '`GARLIC`은 마늘, `MUGWORT`는 쑥입니다.'
+        category:
+          $ref: '#/components/schemas/DiaryCategory'
+          description: 지급 당시 사용자가 확정한 분류입니다. 원본 일기가 수정·삭제돼도 바뀌지 않습니다. 먹인 곰의 성향에 이 값이 반영됩니다.
+    CalendarMonth:
+      type: object
+      required: [month, days]
+      properties:
+        month:
+          $ref: '#/components/schemas/ServiceMonth'
+        days:
+          type: array
+          items:
+            type: object
+            required: [date, categories]
+            properties:
+              date:
+                $ref: '#/components/schemas/ServiceDate'
+              categories:
+                type: array
+                uniqueItems: true
+                minItems: 1
+                maxItems: 5
+                items:
+                  $ref: '#/components/schemas/DiaryCategory'
+    Character:
+      type: object
+      required: [id, stage, feedingCount, personalityCounts]
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        stage:
+          type: string
+          enum: [BABY_BEAR, YOUNG_BEAR, ADULT_BEAR, HALF_HUMAN, HUMAN]
+          description: 섭취 횟수에 따라 BABY_BEAR(0~3회), YOUNG_BEAR(4~8회), ADULT_BEAR(9~14회), HALF_HUMAN(15~20회), HUMAN(21회) 순으로
+            성장합니다.
+        feedingCount:
+          type: integer
+          minimum: 0
+          maximum: 21
+          description: 이 캐릭터에게 먹인 먹이의 수입니다.
+        personalityCounts:
+          type: object
+          description: 이 곰이 섭취한 먹이의 지급 당시 분류별 누계입니다. 합계는 feedingCount와 같으며 0인 분류도 반환합니다. 별도 순위는 없습니다.
+          required: [SUNLIGHT, MOONLIGHT, WISDOM, COURAGE, LOVE]
+          additionalProperties: false
+          properties:
+            SUNLIGHT: {type: integer, minimum: 0, maximum: 21}
+            MOONLIGHT: {type: integer, minimum: 0, maximum: 21}
+            WISDOM: {type: integer, minimum: 0, maximum: 21}
+            COURAGE: {type: integer, minimum: 0, maximum: 21}
+            LOVE: {type: integer, minimum: 0, maximum: 21}
+    FeedingResult:
+      type: object
+      required: [rewardId, character, newBear]
+      properties:
+        rewardId:
+          $ref: '#/components/schemas/Uuid'
+        character:
+          $ref: '#/components/schemas/Character'
+        newBear:
+          oneOf:
+            - $ref: '#/components/schemas/Character'
+              properties:
+                stage:
+                  const: BABY_BEAR
+                feedingCount:
+                  const: 0
+            - {type: 'null'}
+          description: 21회 도달 시 새 ID의 아기곰입니다. 모든 성향 수치는 0입니다. 1~20회에는 필드를 생략하지 않고 null을 보냅니다.
+      if:
+        properties:
+          character:
+            properties:
+              feedingCount:
+                const: 21
+      then:
+        properties:
+          character:
+            properties:
+              stage:
+                const: HUMAN
+          newBear: {type: object}
+      else:
+        properties:
+          character:
+            properties:
+              stage:
+                not:
+                  const: HUMAN
+              feedingCount:
+                minimum: 1
+          newBear: {type: 'null'}
+    MemoryList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            required: [diaryId, text]
+            properties:
+              diaryId:
+                $ref: '#/components/schemas/Uuid'
+                description: GET /api/v1/diaries/{diaryId}로 연결할 원본 일기의 ID입니다.
+              text: {type: string, description: 원문을 인용한 일반 텍스트입니다. HTML로 렌더링하지 마세요.}
+        nextCursor:
+          oneOf:
+            - $ref: '#/components/schemas/Uuid'
+            - {type: 'null'}
+          description: 다음 페이지가 있으면 이번 마지막 항목의 일기 ID입니다. 마지막 페이지에는 null을 반환합니다.
+    ProblemDetails:
+      type: object
+      description: 인증 필터 또는 Spring MVC가 반환하는 오류입니다. type과 instance 등 일부 필드는 처리 경로에 따라 생략됩니다.
+      externalDocs:
+        url: https://www.rfc-editor.org/rfc/rfc9457.html
+      properties:
+        type: {type: string, format: uri-reference}
+        title: {type: string}
+        status: {type: integer, minimum: 400, maximum: 599}
+        detail: {type: string}
+        instance: {type: string, format: uri-reference}
+      required: [title, status]
+    RecommendCategory:
+      type: object
+      required: [content]
+      properties:
+        content:
+          $ref: '#/components/schemas/DiaryContent'
+    CategoryRecommendation:
+      type: object
+      required: [category]
+      properties:
+        category:
+          $ref: '#/components/schemas/DiaryCategory'
+    FoodRewardList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/FoodReward'
+    CharacterList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Character'
+          minItems: 1
+          description: 현재 키우는 곰 한 마리와 인간이 된 캐릭터 0명 이상입니다.
+    FeedingRequest:
+      type: object
+      required: [rewardId]
+      properties:
+        rewardId:
+          $ref: '#/components/schemas/Uuid'
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status: {type: string, description: 애플리케이션 상태 코드}
+        groups:
+          type: array
+          items: {type: string}
+          description: 상태 조회 루트에서 제공하는 그룹 이름
+    UpdateDiaryRequest:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        content:
+          $ref: '#/components/schemas/DiaryContent'
+        category:
+          $ref: '#/components/schemas/DiaryCategory'
+      description: 한 항목 이상을 보냅니다. 생략한 값은 유지하고 null은 허용하지 않습니다. ID, 작성자, 날짜, 캐릭터와 먹이는 수정할 수 없습니다.
