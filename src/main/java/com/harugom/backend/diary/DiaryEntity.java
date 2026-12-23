@@ -61,4 +61,18 @@ class DiaryEntity {
         this.category = diary.category();
         this.createRequestId = requestId;
     }
+
+    void update(String content, DiaryCategory category) {
+        if (content != null) {
+            this.content = content;
+        }
+
+        if (category != null) {
+            this.category = category;
+        }
+    }
+
+    DiaryDetail toDetail() {
+        return new DiaryDetail(id, diaryDate, content, category, characterId);
+    }
 }

@@ -38,6 +38,17 @@ public class DiaryRepository {
             .getSingleResultOrNull());
     }
 
+    List<FoodReward> findAvailableFoodRewards(UUID userId) {
+        return entities.createQuery("""
+            SELECT new com.harugom.backend.diary.FoodReward(f.id, f.foodType, f.category)
+            FROM FoodRewardEntity f
+            WHERE f.userId = :userId AND f.fedToCharacterId IS NULL
+            ORDER BY f.rewardDate, f.id
+            """, FoodReward.class)
+            .setParameter("userId", userId)
+            .getResultList();
+    }
+
     public void insertDiary(UUID userId, UUID characterId, Diary diary, UUID requestId) {
         entities.persist(new DiaryEntity(userId, characterId, diary, requestId));
     }
@@ -82,6 +93,18 @@ public class DiaryRepository {
         return Optional.ofNullable(entities.createQuery(DIARY_PROJECTION + """
                 WHERE diary.userId = :userId AND diary.id = :diaryId AND diary.deletedAt IS NULL
                 """, Diary.class)
+            .setParameter("userId", userId)
+            .setParameter("diaryId", diaryId)
+            .getSingleResultOrNull());
+    }
+
+    Optional<DiaryEntity> findDiaryForUpdate(UUID userId, UUID diaryId) {
+        return Optional.ofNullable(entities.createQuery("""
+            SELECT diary FROM DiaryEntity diary
+            WHERE diary.userId = :userId
+              AND diary.id = :diaryId
+              AND diary.deletedAt IS NULL
+            """, DiaryEntity.class)
             .setParameter("userId", userId)
             .setParameter("diaryId", diaryId)
             .getSingleResultOrNull());
