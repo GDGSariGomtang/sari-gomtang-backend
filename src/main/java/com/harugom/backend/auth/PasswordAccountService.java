@@ -1,9 +1,6 @@
 package com.harugom.backend.auth;
 
-import com.harugom.backend.character.BearEntity;
 import jakarta.persistence.EntityManager;
-import java.time.Clock;
-import java.util.UUID;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -12,6 +9,9 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
+
+import java.time.Clock;
+import java.util.UUID;
 
 @Service
 class PasswordAccountService {
@@ -23,9 +23,11 @@ class PasswordAccountService {
     private final String placeholderHash;
     private final TransactionTemplate transaction;
     private final Clock clock;
+    private final UserRegistrationService registrationService;
 
     PasswordAccountService(UserRepository users, PasswordAccountRepository accounts, EntityManager entities,
-        AppSessions sessions, PasswordEncoder encoder, PlatformTransactionManager manager, Clock clock) {
+                           AppSessions sessions, PasswordEncoder encoder, PlatformTransactionManager manager, Clock clock,
+                           UserRegistrationService registrationService) {
         this.users = users;
         this.accounts = accounts;
         this.entities = entities;
@@ -35,6 +37,7 @@ class PasswordAccountService {
         this.transaction = new TransactionTemplate(manager);
         this.transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         this.clock = clock;
+        this.registrationService = registrationService;
     }
 
     Profile register(String email, String password, UUID existingUserId) {
@@ -48,7 +51,9 @@ class PasswordAccountService {
                 if (accounts.existsByEmail(email)) {
                     throw duplicateAccount();
                 }
-                UUID userId = existingUserId == null ? createUserWithBear() : lockExistingUser(existingUserId);
+                UUID userId = existingUserId == null
+                    ? registrationService.createUserWithBear()
+                    : lockExistingUser(existingUserId);
                 entities.persist(new PasswordAccount(userId, email, hash));
                 accounts.flush();
                 return new Profile(userId, email);
@@ -87,12 +92,6 @@ class PasswordAccountService {
     Profile profile(UUID userId) {
         String email = accounts.findById(userId).map(PasswordAccount::email).orElse(null);
         return new Profile(userId, email);
-    }
-
-    private UUID createUserWithBear() {
-        UUID userId = users.saveAndFlush(new UserEntity()).getId();
-        entities.persist(new BearEntity(UUID.randomUUID(), userId, "RAISING"));
-        return userId;
     }
 
     private UUID lockExistingUser(UUID userId) {
